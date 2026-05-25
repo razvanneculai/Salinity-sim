@@ -1,0 +1,649 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Hidroliza Simulator — Salinity Hotspot Demo</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #0b1622;
+    color: #d8e3ee;
+    font-family: -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  .wrap {
+    max-width: 1140px;
+    margin: 18px auto;
+    padding: 0 16px;
+  }
+  h1 {
+    font-size: 18px;
+    font-weight: 600;
+    margin: 0 0 10px 0;
+    color: #e7f0fa;
+  }
+  .sub {
+    font-size: 12px;
+    color: #7f95ad;
+    margin-bottom: 12px;
+  }
+  canvas {
+    display: block;
+    border: 1px solid #1f3346;
+    border-radius: 6px;
+    background: #08111c;
+  }
+  #math {
+    margin-top: 12px;
+    background: #0d1b2a;
+    border: 1px solid #1f3346;
+    border-radius: 6px;
+    padding: 12px 14px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 1.55;
+    white-space: pre;
+    color: #c6d6e6;
+  }
+  #math .hi { color: #ffd166; }
+  #math .lo { color: #6a8aa8; }
+  #math .ok { color: #79e6a2; }
+  #math .warn { color: #ff9b6a; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Hidroliza Simulator — Salinity Hotspot Targeting</h1>
+  <div class="sub">5 sensors on one leg of the offshore skeleton. The hotspot drifts every 10 s; the carriage tracks the interpolated peak in real time.</div>
+  <canvas id="scene" width="1100" height="700"></canvas>
+  <div id="math">loading…</div>
+</div>
+
+<script>
+(() => {
+  // ---------- Config ----------
+  const CFG = {
+    seaTop: 0,
+    seaFloor: 1200,           // meters
+    sensorDepths: [200, 400, 600, 800, 1000],
+    sensorSpacing: 200,
+    S_max: 35,                // PSU at hotspot center
+    sigma: 150,               // meters — Gaussian falloff
+    hotspotPeriodMs: 10000,
+    hotspotEaseMs: 1000,
+    carriageSpeed: 200,       // m/s
+    eps: 0.5,                 // PSU — below this, sensor is "no signal"
+    // canvas geometry
+    canvasW: 1100,
+    canvasH: 700,
+    plotX: 60,                // left edge of water column
+    plotW: 880,               // width of water column
+    plotY: 40,                // top
+    plotH: 620,               // height (maps to seaTop..seaFloor)
+    legendX: 970,
+    legendW: 28,
+    legendY: 40,
+    legendH: 620,
+    // heatmap buffer (low-res, then scaled)
+    bufW: 200,
+    bufH: 140,
+  };
+  CFG.legX = CFG.plotX + CFG.plotW * 0.52; // horizontal position of the leg, in canvas px
+  CFG.legXMeters = (CFG.legX - CFG.plotX) / CFG.plotW * 2000 - 1000; // arbitrary "meters" for x axis (-1000..+1000)
+
+  // ---------- State ----------
+  const state = {
+    hotspot: { d: 600, target: 600, easeStart: 0, easeFrom: 600, easing: false },
+    nextJumpAt: 0,
+    carriage: { d: 600 },
+    lastT: 0,
+    estimatedPeak: 600,
+    readings: [0,0,0,0,0],
+    computation: null,
+  };
+
+  // ---------- Coordinate helpers ----------
+  const depthToY = (d) => CFG.plotY + (d - CFG.seaTop) / (CFG.seaFloor - CFG.seaTop) * CFG.plotH;
+  const xMetersToCanvas = (x) => {
+    // map meters [-1000..+1000] to plot pixels
+    return CFG.plotX + (x + 1000) / 2000 * CFG.plotW;
+  };
+  const canvasXToMeters = (px) => (px - CFG.plotX) / CFG.plotW * 2000 - 1000;
+  const canvasYToDepth = (py) => CFG.seaTop + (py - CFG.plotY) / CFG.plotH * (CFG.seaFloor - CFG.seaTop);
+
+  // ---------- Salinity field ----------
+  function salinityAt(xMeters, depth) {
+    const dx = xMeters - CFG.legXMeters; // hotspot is on the leg axis
+    const dd = depth - state.hotspot.d;
+    const r2 = dx*dx + dd*dd;
+    return CFG.S_max * Math.exp(-r2 / (2 * CFG.sigma * CFG.sigma));
+  }
+
+  // ---------- Colormap ----------
+  // 5-stop viridis-ish: dark navy -> teal -> green -> yellow -> red
+  const STOPS = [
+    [0.00, [12, 22, 48]],
+    [0.25, [22, 90, 130]],
+    [0.50, [40, 170, 130]],
+    [0.75, [240, 200, 60]],
+    [1.00, [220, 60, 50]],
+  ];
+  function salinityToColor(s) {
+    const t = Math.max(0, Math.min(1, s / CFG.S_max));
+    for (let i = 0; i < STOPS.length - 1; i++) {
+      const [t0, c0] = STOPS[i], [t1, c1] = STOPS[i+1];
+      if (t <= t1) {
+        const u = (t - t0) / (t1 - t0);
+        return [
+          Math.round(c0[0] + (c1[0]-c0[0])*u),
+          Math.round(c0[1] + (c1[1]-c0[1])*u),
+          Math.round(c0[2] + (c1[2]-c0[2])*u),
+        ];
+      }
+    }
+    return STOPS[STOPS.length-1][1];
+  }
+  const rgb = (c) => `rgb(${c[0]},${c[1]},${c[2]})`;
+
+  // ---------- Rendering ----------
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d');
+
+  // offscreen heatmap buffer
+  const buf = document.createElement('canvas');
+  buf.width = CFG.bufW;
+  buf.height = CFG.bufH;
+  const bctx = buf.getContext('2d');
+  const bimg = bctx.createImageData(CFG.bufW, CFG.bufH);
+
+  function renderHeatmap() {
+    const data = bimg.data;
+    for (let j = 0; j < CFG.bufH; j++) {
+      const py = CFG.plotY + (j + 0.5) / CFG.bufH * CFG.plotH;
+      const depth = canvasYToDepth(py);
+      for (let i = 0; i < CFG.bufW; i++) {
+        const px = CFG.plotX + (i + 0.5) / CFG.bufW * CFG.plotW;
+        const xm = canvasXToMeters(px);
+        const s = salinityAt(xm, depth);
+        const c = salinityToColor(s);
+        const k = (j * CFG.bufW + i) * 4;
+        data[k] = c[0]; data[k+1] = c[1]; data[k+2] = c[2]; data[k+3] = 255;
+      }
+    }
+    bctx.putImageData(bimg, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(buf, CFG.plotX, CFG.plotY, CFG.plotW, CFG.plotH);
+  }
+
+  function renderLegend() {
+    // vertical gradient — top = S_max (warm), bottom = 0 (cold)
+    const x = CFG.legendX, y = CFG.legendY, w = CFG.legendW, h = CFG.legendH;
+    const g = ctx.createLinearGradient(0, y, 0, y + h);
+    for (let i = 0; i <= 10; i++) {
+      const t = i / 10;
+      // top of legend = high salinity, so invert
+      const c = salinityToColor((1 - t) * CFG.S_max);
+      g.addColorStop(t, rgb(c));
+    }
+    ctx.fillStyle = g;
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = '#1f3346';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + 0.5, y + 0.5, w, h);
+
+    // ticks
+    ctx.fillStyle = '#9fb3c8';
+    ctx.font = '11px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    const vals = [35, 30, 25, 20, 15, 10, 5, 0];
+    for (const v of vals) {
+      const ty = y + (1 - v / CFG.S_max) * h;
+      ctx.fillRect(x + w, ty, 4, 1);
+      ctx.fillText(`${v.toFixed(0)} PSU`, x + w + 8, ty);
+    }
+    // title
+    ctx.save();
+    ctx.translate(x - 8, y + h / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#7f95ad';
+    ctx.font = '11px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillText('Salinity', 0, 0);
+    ctx.restore();
+  }
+
+  function renderDepthAxis() {
+    ctx.fillStyle = '#7f95ad';
+    ctx.font = '11px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'right';
+    ctx.strokeStyle = '#2a3f55';
+    ctx.lineWidth = 1;
+    for (let d = 0; d <= 1200; d += 100) {
+      const y = depthToY(d);
+      ctx.fillText(`${d} m`, CFG.plotX - 6, y);
+      ctx.beginPath();
+      ctx.moveTo(CFG.plotX, y + 0.5);
+      ctx.lineTo(CFG.plotX + 4, y + 0.5);
+      ctx.stroke();
+    }
+    // sea surface line
+    ctx.strokeStyle = '#7eb6e6';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(CFG.plotX, CFG.plotY + 0.5);
+    ctx.lineTo(CFG.plotX + CFG.plotW, CFG.plotY + 0.5);
+    ctx.stroke();
+    ctx.fillStyle = '#7eb6e6';
+    ctx.textAlign = 'left';
+    ctx.fillText('sea surface  0 m', CFG.plotX + 6, CFG.plotY + 12);
+    // sea floor
+    ctx.strokeStyle = '#5a4a36';
+    ctx.beginPath();
+    ctx.moveTo(CFG.plotX, CFG.plotY + CFG.plotH - 0.5);
+    ctx.lineTo(CFG.plotX + CFG.plotW, CFG.plotY + CFG.plotH - 0.5);
+    ctx.stroke();
+    ctx.fillStyle = '#a18560';
+    ctx.fillText('sea floor  1200 m', CFG.plotX + 6, CFG.plotY + CFG.plotH - 10);
+  }
+
+  function renderStructure() {
+    // ---- Platform (rectangular deck, sits above sea surface) ----
+    const deckTopY = 6;
+    const deckBotY = CFG.plotY - 4;   // just above sea surface line
+    const deckHalfW = 110;
+    const deckLeft = CFG.legX - deckHalfW;
+    const deckRight = CFG.legX + deckHalfW;
+    ctx.fillStyle = '#3b556e';
+    ctx.fillRect(deckLeft, deckTopY, deckRight - deckLeft, deckBotY - deckTopY);
+    ctx.strokeStyle = '#7c98b6';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(deckLeft + 0.5, deckTopY + 0.5, deckRight - deckLeft - 1, deckBotY - deckTopY - 1);
+    // top equipment stripe
+    ctx.fillStyle = '#2a3f55';
+    ctx.fillRect(deckLeft + 20, deckTopY + 4, deckRight - deckLeft - 40, 6);
+    // label
+    ctx.fillStyle = '#cfdcea';
+    ctx.font = '11px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('PLATFORM', CFG.legX, (deckTopY + deckBotY) / 2);
+
+    // ---- Two splayed jacket legs (profile view) ----
+    // Each leg goes from the deck corner down-and-outward to the sea floor.
+    const topInset = 26;      // legs attach inboard of deck corners
+    const bottomSplay = 200;  // pixels each leg splays past its top attachment at the floor
+    const floorY = CFG.plotY + CFG.plotH;
+    const legTopL = { x: deckLeft + topInset,  y: deckBotY };
+    const legBotL = { x: deckLeft + topInset - bottomSplay, y: floorY };
+    const legTopR = { x: deckRight - topInset, y: deckBotY };
+    const legBotR = { x: deckRight - topInset + bottomSplay, y: floorY };
+
+    const legThickness = 9;
+    function drawLeg(top, bot) {
+      const dx = bot.x - top.x, dy = bot.y - top.y;
+      const len = Math.hypot(dx, dy);
+      const nx = -dy / len, ny = dx / len; // unit normal
+      const hx = nx * legThickness / 2, hy = ny * legThickness / 2;
+      ctx.beginPath();
+      ctx.moveTo(top.x - hx, top.y - hy);
+      ctx.lineTo(top.x + hx, top.y + hy);
+      ctx.lineTo(bot.x + hx, bot.y + hy);
+      ctx.lineTo(bot.x - hx, bot.y - hy);
+      ctx.closePath();
+      ctx.fillStyle = '#2c4763';
+      ctx.fill();
+      ctx.strokeStyle = '#7c98b6';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+    drawLeg(legTopL, legBotL);
+    drawLeg(legTopR, legBotR);
+
+    // ---- Horizontal + X cross-bracing between the legs (jacket framework) ----
+    // pick a few "horizon" depths and draw braces between the leg interpolated points
+    function pointOnLeg(top, bot, t) {
+      return { x: top.x + (bot.x - top.x) * t, y: top.y + (bot.y - top.y) * t };
+    }
+    const braceTs = [0.20, 0.50, 0.80];
+    ctx.strokeStyle = 'rgba(124, 152, 182, 0.55)';
+    ctx.lineWidth = 1.2;
+    // horizontal braces
+    for (const t of braceTs) {
+      const pl = pointOnLeg(legTopL, legBotL, t);
+      const pr = pointOnLeg(legTopR, legBotR, t);
+      ctx.beginPath();
+      ctx.moveTo(pl.x, pl.y);
+      ctx.lineTo(pr.x, pr.y);
+      ctx.stroke();
+    }
+    // X braces between consecutive horizon levels
+    const xTs = [[0.20, 0.50], [0.50, 0.80]];
+    for (const [t0, t1] of xTs) {
+      const a0 = pointOnLeg(legTopL, legBotL, t0);
+      const a1 = pointOnLeg(legTopR, legBotR, t1);
+      const b0 = pointOnLeg(legTopR, legBotR, t0);
+      const b1 = pointOnLeg(legTopL, legBotL, t1);
+      ctx.beginPath();
+      ctx.moveTo(a0.x, a0.y); ctx.lineTo(a1.x, a1.y);
+      ctx.moveTo(b0.x, b0.y); ctx.lineTo(b1.x, b1.y);
+      ctx.stroke();
+    }
+
+    // ---- Sensor cable: vertical line dropping from platform center ----
+    const cableTopY = deckBotY;
+    const cableBotY = floorY;
+    ctx.strokeStyle = '#4a6783';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(CFG.legX, cableTopY);
+    ctx.lineTo(CFG.legX, cableBotY);
+    ctx.stroke();
+    // winch box at top of cable
+    ctx.fillStyle = '#1f3346';
+    ctx.fillRect(CFG.legX - 10, deckBotY - 6, 20, 8);
+    ctx.strokeStyle = '#7c98b6';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(CFG.legX - 10 + 0.5, deckBotY - 6 + 0.5, 20 - 1, 8 - 1);
+
+    // sensors
+    for (let i = 0; i < CFG.sensorDepths.length; i++) {
+      const d = CFG.sensorDepths[i];
+      const y = depthToY(d);
+      const s = state.readings[i];
+      const col = salinityToColor(s);
+      ctx.beginPath();
+      ctx.arc(CFG.legX, y, 9, 0, Math.PI * 2);
+      ctx.fillStyle = rgb(col);
+      ctx.fill();
+      ctx.strokeStyle = '#0b1622';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      // label — placed well to the right of the jacket footprint
+      const labelX = CFG.legX + 290;
+      // thin guide tick from sensor to label so the association stays clear
+      ctx.strokeStyle = 'rgba(207, 220, 234, 0.35)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(CFG.legX + 12, y);
+      ctx.lineTo(labelX - 6, y);
+      ctx.stroke();
+      ctx.fillStyle = '#cfdcea';
+      ctx.font = '11px ui-monospace, Menlo, Consolas, monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`S${i+1}  ${d}m  ${s.toFixed(2)} PSU`, labelX, y);
+    }
+
+    // estimated peak tick (red short arrow on the leg's left side)
+    if (state.computation && !state.computation.outOfRange) {
+      const yp = depthToY(state.estimatedPeak);
+      ctx.strokeStyle = '#ff5b5b';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(CFG.legX - 22, yp);
+      ctx.lineTo(CFG.legX - 8, yp);
+      ctx.stroke();
+      // arrow head
+      ctx.beginPath();
+      ctx.moveTo(CFG.legX - 8, yp);
+      ctx.lineTo(CFG.legX - 14, yp - 4);
+      ctx.lineTo(CFG.legX - 14, yp + 4);
+      ctx.closePath();
+      ctx.fillStyle = '#ff5b5b';
+      ctx.fill();
+      ctx.fillStyle = '#ff8a8a';
+      ctx.font = '11px ui-monospace, Menlo, Consolas, monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`est. peak ${state.estimatedPeak.toFixed(1)} m`, CFG.legX - 26, yp);
+    }
+
+    // carriage — rounded rectangle wrapped around the leg
+    {
+      const cy = depthToY(state.carriage.d);
+      const cw = 56, ch = 22;
+      ctx.fillStyle = 'rgba(255,255,255,0.92)';
+      ctx.strokeStyle = '#1c2a3a';
+      ctx.lineWidth = 1.5;
+      roundRect(ctx, CFG.legX - cw/2, cy - ch/2, cw, ch, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#1c2a3a';
+      ctx.font = '11px ui-monospace, Menlo, Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('carriage', CFG.legX, cy);
+    }
+
+    // hotspot center ring
+    {
+      const hx = xMetersToCanvas(CFG.legXMeters);
+      const hy = depthToY(state.hotspot.d);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 10, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(hx, hy, 2, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+    }
+  }
+
+  function roundRect(c, x, y, w, h, r) {
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.lineTo(x + w - r, y);
+    c.quadraticCurveTo(x + w, y, x + w, y + r);
+    c.lineTo(x + w, y + h - r);
+    c.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    c.lineTo(x + r, y + h);
+    c.quadraticCurveTo(x, y + h, x, y + h - r);
+    c.lineTo(x, y + r);
+    c.quadraticCurveTo(x, y, x + r, y);
+    c.closePath();
+  }
+
+  // ---------- Peak computation ----------
+  function computePeak(readings) {
+    const depths = CFG.sensorDepths;
+    // sort indices by reading desc
+    const order = readings.map((s, i) => i).sort((a, b) => readings[b] - readings[a]);
+    const top3idx = order.slice(0, 3);
+    const allLow = readings.every(r => r < CFG.eps);
+
+    if (allLow) {
+      return {
+        outOfRange: true,
+        method: 'out_of_range',
+        formula: 'All sensor readings < ε. Hotspot out of array range — carriage frozen.',
+        peak: state.estimatedPeak,
+      };
+    }
+
+    // If the highest-reading sensor is an edge sensor (S1 top or S5 bottom),
+    // the true peak is outside the array. Parabolic interpolation would
+    // extrapolate unreliably — park the carriage at that edge sensor instead.
+    const maxIdx = order[0];
+    if (maxIdx === 0 || maxIdx === depths.length - 1) {
+      const edgeName = maxIdx === 0 ? 'top' : 'bottom';
+      const formula =
+`Highest reading is at the ${edgeName} sensor (S${maxIdx+1} @ ${depths[maxIdx]} m, ${readings[maxIdx].toFixed(3)} PSU).
+True peak lies outside the sensor array — parabolic fit would extrapolate.
+Decision: park carriage at S${maxIdx+1} = ${depths[maxIdx]} m (closest reachable point).`;
+      return {
+        outOfRange: false,
+        method: 'edge_clamp',
+        formula,
+        peak: depths[maxIdx],
+      };
+    }
+
+    // Check if top3 are consecutive (sorted by index, differences of 1)
+    const sortedIdx = [...top3idx].sort((a, b) => a - b);
+    const consecutive =
+      sortedIdx.length === 3 &&
+      sortedIdx[1] - sortedIdx[0] === 1 &&
+      sortedIdx[2] - sortedIdx[1] === 1;
+
+    if (consecutive) {
+      const i1 = sortedIdx[0], i2 = sortedIdx[1], i3 = sortedIdx[2];
+      const d1 = depths[i1], d2 = depths[i2], d3 = depths[i3];
+      const s1 = readings[i1], s2 = readings[i2], s3 = readings[i3];
+      const denom = (s1 - 2*s2 + s3);
+      let peak;
+      let formula;
+      if (Math.abs(denom) < 1e-6) {
+        peak = d2;
+        formula =
+`Top-3 consecutive: (d1=${d1}, s1=${s1.toFixed(3)}), (d2=${d2}, s2=${s2.toFixed(3)}), (d3=${d3}, s3=${s3.toFixed(3)})
+Parabolic fit denominator ≈ 0 (flat). Falling back to peak = d2 = ${d2.toFixed(1)} m`;
+      } else {
+        const offset = 0.5 * (s1 - s3) / denom * CFG.sensorSpacing;
+        peak = d2 + offset;
+        // clamp to [d1, d3]
+        const clamped = Math.max(d1, Math.min(d3, peak));
+        formula =
+`Top-3 consecutive sensors  →  3-point parabolic peak
+  (d1, s1) = (${d1} m, ${s1.toFixed(3)} PSU)
+  (d2, s2) = (${d2} m, ${s2.toFixed(3)} PSU)
+  (d3, s3) = (${d3} m, ${s3.toFixed(3)} PSU)
+  Δd = ${CFG.sensorSpacing} m
+
+  peak = d2 + ½·(s1 − s3) / (s1 − 2·s2 + s3) · Δd
+       = ${d2} + 0.5·(${s1.toFixed(3)} − ${s3.toFixed(3)}) / (${s1.toFixed(3)} − 2·${s2.toFixed(3)} + ${s3.toFixed(3)}) · ${CFG.sensorSpacing}
+       = ${d2} + 0.5·(${(s1-s3).toFixed(3)}) / (${denom.toFixed(3)}) · ${CFG.sensorSpacing}
+       = ${peak.toFixed(2)} m${peak !== clamped ? `   →  clamped to [${d1}, ${d3}] = ${clamped.toFixed(2)} m` : ''}`;
+        peak = clamped;
+      }
+      return { outOfRange: false, method: 'parabolic', formula, peak };
+    } else {
+      // fall back to weighted average of top 2
+      const i1 = order[0], i2 = order[1];
+      const d1 = depths[i1], d2 = depths[i2];
+      const s1 = readings[i1], s2 = readings[i2];
+      const peak = (d1*s1 + d2*s2) / (s1 + s2);
+      const formula =
+`Top-3 not consecutive (readings nearly uniform / noisy)  →  fallback: weighted average of top 2
+  (d_a, s_a) = (${d1} m, ${s1.toFixed(3)} PSU)
+  (d_b, s_b) = (${d2} m, ${s2.toFixed(3)} PSU)
+
+  peak = (d_a·s_a + d_b·s_b) / (s_a + s_b)
+       = (${d1}·${s1.toFixed(3)} + ${d2}·${s2.toFixed(3)}) / (${s1.toFixed(3)} + ${s2.toFixed(3)})
+       = ${peak.toFixed(2)} m`;
+      return { outOfRange: false, method: 'weighted2', formula, peak };
+    }
+  }
+
+  // ---------- Hotspot scheduling ----------
+  function scheduleNextHotspot(now) {
+    state.hotspot.easeFrom = state.hotspot.d;
+    state.hotspot.target = Math.random() * CFG.seaFloor; // 0..1200
+    state.hotspot.easeStart = now;
+    state.hotspot.easing = true;
+    state.nextJumpAt = now + CFG.hotspotPeriodMs;
+  }
+
+  function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
+
+  function tweenHotspot(now) {
+    if (!state.hotspot.easing) return;
+    const t = (now - state.hotspot.easeStart) / CFG.hotspotEaseMs;
+    if (t >= 1) {
+      state.hotspot.d = state.hotspot.target;
+      state.hotspot.easing = false;
+    } else {
+      const u = easeOutCubic(Math.max(0, t));
+      state.hotspot.d = state.hotspot.easeFrom + (state.hotspot.target - state.hotspot.easeFrom) * u;
+    }
+  }
+
+  // ---------- Carriage motion ----------
+  function moveCarriage(dt) {
+    if (state.computation && state.computation.outOfRange) return;
+    const target = state.estimatedPeak;
+    const cur = state.carriage.d;
+    const diff = target - cur;
+    const maxStep = CFG.carriageSpeed * dt;
+    if (Math.abs(diff) <= maxStep) {
+      state.carriage.d = target;
+    } else {
+      state.carriage.d = cur + Math.sign(diff) * maxStep;
+    }
+  }
+
+  // ---------- Math panel ----------
+  const mathEl = document.getElementById('math');
+  function updateMathPanel(now) {
+    const remain = Math.max(0, (state.nextJumpAt - now) / 1000);
+    const lines = [];
+    lines.push(`Hotspot true depth: ${state.hotspot.d.toFixed(1)} m    (next move in ${remain.toFixed(1)} s)`);
+    lines.push('');
+    lines.push('Sensor readings (depth, salinity PSU):');
+    const sortedDesc = state.readings.map((s, i) => [i, s]).sort((a, b) => b[1] - a[1]);
+    let line = '  ';
+    for (let i = 0; i < CFG.sensorDepths.length; i++) {
+      line += `S${i+1}@${CFG.sensorDepths[i]}m=${state.readings[i].toFixed(2)}   `;
+    }
+    lines.push(line.trimEnd());
+    lines.push('');
+    lines.push(`Top sensors (desc): ${sortedDesc.map(([i, s]) => `S${i+1}(${s.toFixed(2)})`).join('  ')}`);
+    lines.push('');
+    if (state.computation) {
+      lines.push(state.computation.formula);
+      lines.push('');
+      if (!state.computation.outOfRange) {
+        lines.push(`Estimated peak: ${state.estimatedPeak.toFixed(2)} m   |   Carriage: ${state.carriage.d.toFixed(2)} m   |   Error vs truth: ${(state.estimatedPeak - state.hotspot.d).toFixed(2)} m`);
+      } else {
+        lines.push(`Carriage holding at ${state.carriage.d.toFixed(2)} m (no signal)`);
+      }
+    }
+    mathEl.textContent = lines.join('\n');
+  }
+
+  // ---------- Frame ----------
+  function frame(t) {
+    if (!state.lastT) state.lastT = t;
+    const dt = Math.min(0.05, (t - state.lastT) / 1000); // cap dt
+    state.lastT = t;
+
+    if (t >= state.nextJumpAt) scheduleNextHotspot(t);
+    tweenHotspot(t);
+
+    // sensor readings
+    for (let i = 0; i < CFG.sensorDepths.length; i++) {
+      state.readings[i] = salinityAt(CFG.legXMeters, CFG.sensorDepths[i]);
+    }
+
+    // compute peak
+    state.computation = computePeak(state.readings);
+    if (!state.computation.outOfRange) state.estimatedPeak = state.computation.peak;
+
+    // carriage
+    moveCarriage(dt);
+
+    // draw
+    ctx.clearRect(0, 0, CFG.canvasW, CFG.canvasH);
+    renderHeatmap();
+    renderDepthAxis();
+    renderStructure();
+    renderLegend();
+
+    updateMathPanel(t);
+
+    requestAnimationFrame(frame);
+  }
+
+  // kick off
+  scheduleNextHotspot(0);
+  state.hotspot.d = state.hotspot.target; // start at first random spot, not mid-tween
+  state.hotspot.easing = false;
+  state.carriage.d = state.hotspot.d;
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
